@@ -274,17 +274,15 @@ func (f *catFactFetcher) delay(attempt int, err error) time.Duration {
 		return min(se.RetryAfter, f.cfg.maxBackoff)
 	}
 	d := f.cfg.backoff << uint(attempt)
-	if d <= 0 || d > f.cfg.maxBackoff { // <= 0 guards against shift overflow
+	if d <= 0 || d > f.cfg.maxBackoff {
 		d = f.cfg.maxBackoff
 	}
 	if f.cfg.jitter && d > 0 {
-		// Full jitter: random value in [0, d]
 		return time.Duration(f.cfg.randFloat64() * float64(d))
 	}
 	return d
 }
 
-// parseRetryAfter supports both delta-seconds and HTTP-date forms of Retry-After.
 func parseRetryAfter(v string, now time.Time) time.Duration {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -304,7 +302,6 @@ func parseRetryAfter(v string, now time.Time) time.Duration {
 	return 0
 }
 
-// sleepCtx waits for d or until ctx is done, whichever comes first.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -319,25 +316,17 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// ---------------------------------------------------------------------
-// caching decorator (with singleflight & stale-if-error)
-// ---------------------------------------------------------------------
-
 type inflightCall struct {
 	wg   sync.WaitGroup
 	fact string
 	err  error
 }
 
-// CachedFetcher remembers the last successful fact for ttl.
-// Concurrent callers arriving when the cache is expired share a single
-// upstream flight (singleflight), and if the refresh fails, a previously
-// cached fact (within maxStale, or forever if maxStale == 0) is returned.
 type CachedFetcher struct {
 	next     FactFetcher
 	ttl      time.Duration
 	maxStale time.Duration
-	now      func() time.Time // injectable for tests
+	now      func() time.Time
 
 	mu       sync.Mutex
 	fact     string
@@ -345,7 +334,6 @@ type CachedFetcher struct {
 	inflight *inflightCall
 }
 
-// NewCachedFetcher wraps next with a single-entry TTL cache.
 func NewCachedFetcher(next FactFetcher, ttl time.Duration) *CachedFetcher {
 	return &CachedFetcher{
 		next: next,
@@ -438,11 +426,6 @@ func (c *CachedFetcher) canServeStaleLocked(now time.Time) bool {
 	return now.Sub(c.fetched) <= c.ttl+c.maxStale
 }
 
-// ---------------------------------------------------------------------
-// circuit breaker decorator
-// ---------------------------------------------------------------------
-
-// CircuitState represents the current state of a CircuitBreakerFetcher.
 type CircuitState int
 
 const (
@@ -464,8 +447,6 @@ func (s CircuitState) String() string {
 	}
 }
 
-// CircuitBreakerFetcher stops forwarding requests to next after threshold
-// consecutive failures, failing fast with ErrCircuitOpen until cooldown elapses.
 type CircuitBreakerFetcher struct {
 	next      FactFetcher
 	threshold int
@@ -609,18 +590,11 @@ func (m *InstrumentedFetcher) Snapshot() MetricsSnapshot {
 	}
 }
 
-// ---------------------------------------------------------------------
-// test double
-// ---------------------------------------------------------------------
-
-// FakeResult represents one scripted outcome for FakeFetcher.Sequence.
 type FakeResult struct {
 	Fact string
 	Err  error
 }
 
-// FakeFetcher is a FactFetcher for tests. It supports static responses,
-// scripted call sequences, artificial latency, and custom callbacks.
 type FakeFetcher struct {
 	Fact     string
 	Err      error
