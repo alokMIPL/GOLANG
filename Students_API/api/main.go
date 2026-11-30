@@ -126,6 +126,7 @@ func (s *taskStore) update(ctx context.Context, id int64, title string, done boo
 	return s.get(ctx, id)
 }
 
+
 func (s *taskStore) delete(ctx context.Context, id int64) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM tasks WHERE id = ?`, id)
 	if err != nil {
@@ -183,8 +184,6 @@ func validateTitle(raw string) (string, string) {
 	}
 	return title, ""
 }
-
-// ---------- handlers ----------
 
 // GET /tasks
 func (a *api) listTasks(w http.ResponseWriter, r *http.Request) {
