@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,7 +18,7 @@ import (
 )
 
 const (
-	maxBodyBytes  = 1 << 20 // 1 MB
+	maxBodyBytes  = 64 << 10 // 64 KB: plenty for a title + done flag
 	maxQueryRunes = 100
 )
 
@@ -26,26 +27,42 @@ type api struct {
 	logger *slog.Logger
 }
 
-// newHandler wires routes and middleware. Order matters: the first entry is
-// outermost, so request IDs exist for the logger, and the logger sees the 500
-// written by the panic recoverer.
 func newHandler(store TaskStore, logger *slog.Logger, cfg config) http.Handler {
 	a := &api{store: store, logger: logger}
-	return chain(a.routes(),
+
+	common := []func(http.Handler) http.Handler{
 		requestID,
 		logRequests(logger),
 		recoverPanics(logger),
 		cors(cfg.CORSOrigins),
 		withTimeout(cfg.RequestTimeout),
-		requireToken(cfg.APIToken),
-	)
+	}
+
+	// Probes get request IDs, logging, panic recovery, etc., but NO auth,
+	// so Kubernetes / load balancers can reach them without a token.
+	open := chain(a.probeRoutes(), common...)
+
+	// Everything else requires the API token. Unknown paths / wrong methods
+	// are turned into JSON errors (and still pass through auth + middleware).
+	secured := chain(jsonRouterErrors(a.apiRoutes()),
+		append(slices.Clone(common), requireToken(cfg.APIToken))...)
+
+	top := http.NewServeMux()
+	top.Handle("GET /healthz", open)
+	top.Handle("GET /readyz", open)
+	top.Handle("/", secured)
+	return top
 }
 
-func (a *api) routes() *http.ServeMux {
+func (a *api) probeRoutes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", a.health)
 	mux.HandleFunc("GET /readyz", a.ready)
+	return mux
+}
 
+func (a *api) apiRoutes() *http.ServeMux {
+	mux := http.NewServeMux()
 	mux.HandleFunc("GET /tasks", a.listTasks)
 	mux.HandleFunc("POST /tasks", a.createTask)
 	mux.HandleFunc("DELETE /tasks/completed", a.deleteCompleted)
@@ -58,9 +75,58 @@ func (a *api) routes() *http.ServeMux {
 	return mux
 }
 
+// ---------------------------------------------------------------------
+// JSON errors for router-generated responses (404 / 405 / redirects)
+// ---------------------------------------------------------------------
+
+// captureWriter swallows whatever the mux's built-in handlers write so we
+// can replace the plain-text body with JSON.
+type captureWriter struct {
+	header http.Header
+	status int
+}
+
+func (c *captureWriter) Header() http.Header         { return c.header }
+func (c *captureWriter) Write(b []byte) (int, error) { return len(b), nil }
+func (c *captureWriter) WriteHeader(code int) {
+	if c.status == 0 {
+		c.status = code
+	}
+}
+
+func jsonRouterErrors(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := mux.Handler(r); pattern != "" {
+			mux.ServeHTTP(w, r)
+			return
+		}
+
+		// No route matched: let the mux decide the status, then re-render it.
+		rec := &captureWriter{header: http.Header{}}
+		mux.ServeHTTP(rec, r)
+
+		switch {
+		case rec.status == http.StatusMethodNotAllowed:
+			if allow := rec.header.Get("Allow"); allow != "" {
+				w.Header().Set("Allow", allow)
+			}
+			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		case rec.status >= 300 && rec.status < 400: // path-cleaning redirects
+			if loc := rec.header.Get("Location"); loc != "" {
+				w.Header().Set("Location", loc)
+			}
+			w.WriteHeader(rec.status)
+		default:
+			writeError(w, http.StatusNotFound, "not found")
+		}
+	})
+}
+
+// ---------------------------------------------------------------------
+// Response helpers
+// ---------------------------------------------------------------------
+
 func writeJSON(w http.ResponseWriter, status int, data any) {
-	// Marshal first so an encoding failure becomes a clean 500 rather than a
-	// truncated 200.
 	buf, err := json.Marshal(data)
 	if err != nil {
 		slog.Error("marshal response failed", "error", err)
@@ -130,29 +196,46 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(dst); err != nil {
-		var (
-			maxErr *http.MaxBytesError
-			synErr *json.SyntaxError
-			typErr *json.UnmarshalTypeError
-		)
-		switch {
-		case errors.As(err, &maxErr):
-			return &apiError{http.StatusRequestEntityTooLarge, "request body too large"}
-		case errors.Is(err, io.EOF):
-			return &apiError{http.StatusBadRequest, "request body must not be empty"}
-		case errors.As(err, &synErr), errors.Is(err, io.ErrUnexpectedEOF):
-			return &apiError{http.StatusBadRequest, "malformed JSON"}
-		case errors.As(err, &typErr):
-			return &apiError{http.StatusBadRequest, fmt.Sprintf("field %q has the wrong type", typErr.Field)}
-		default:
-			// e.g. `json: unknown field "x"`; safe and useful to echo.
-			return &apiError{http.StatusBadRequest, err.Error()}
-		}
+		return classifyDecodeError(err)
 	}
+
+	// Reject trailing data. This read can also hit the size limit, so it
+	// goes through the same classifier instead of a blanket 400.
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return classifyDecodeError(err)
+		}
 		return &apiError{http.StatusBadRequest, "body must contain a single JSON value"}
 	}
 	return nil
+}
+
+func classifyDecodeError(err error) error {
+	var (
+		maxErr *http.MaxBytesError
+		synErr *json.SyntaxError
+		typErr *json.UnmarshalTypeError
+	)
+	switch {
+	case errors.As(err, &maxErr):
+		return &apiError{http.StatusRequestEntityTooLarge, "request body too large"}
+	case errors.Is(err, io.EOF):
+		return &apiError{http.StatusBadRequest, "request body must not be empty"}
+	case errors.As(err, &synErr), errors.Is(err, io.ErrUnexpectedEOF):
+		return &apiError{http.StatusBadRequest, "malformed JSON"}
+	case errors.As(err, &typErr):
+		if typErr.Field == "" { // e.g. body is `[]` or `"str"`
+			return &apiError{http.StatusBadRequest, "request body must be a JSON object"}
+		}
+		return &apiError{http.StatusBadRequest, fmt.Sprintf("field %q has the wrong type", typErr.Field)}
+	case strings.HasPrefix(err.Error(), "json: unknown field"):
+		// Safe and useful to echo, e.g. `json: unknown field "x"`.
+		return &apiError{http.StatusBadRequest, err.Error()}
+	default:
+		// Anything else (e.g. a broken connection mid-read): don't leak internals.
+		return &apiError{http.StatusBadRequest, "invalid JSON body"}
+	}
 }
 
 func parseID(r *http.Request) (int64, error) {
@@ -167,11 +250,17 @@ func parseListParams(q url.Values) (ListParams, error) {
 	p := ListParams{Limit: defaultLimit}
 
 	if v := q.Get("done"); v != "" {
-		b, err := strconv.ParseBool(v)
-		if err != nil {
+		// Strict: ParseBool alone would also accept 1, t, T, TRUE, ...
+		switch strings.ToLower(v) {
+		case "true":
+			b := true
+			p.Done = &b
+		case "false":
+			b := false
+			p.Done = &b
+		default:
 			return p, errors.New("done must be true or false")
 		}
-		p.Done = &b
 	}
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -201,6 +290,10 @@ func parseListParams(q url.Values) (ListParams, error) {
 	return p, nil
 }
 
+// ---------------------------------------------------------------------
+// Handlers
+// ---------------------------------------------------------------------
+
 func (a *api) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -209,7 +302,8 @@ func (a *api) ready(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	if err := a.store.Ping(ctx); err != nil {
-		a.logger.Warn("readiness check failed", "error", err)
+		a.logger.Warn("readiness check failed",
+			"request_id", requestIDFrom(r.Context()), "error", err)
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
@@ -223,7 +317,7 @@ type listResponse struct {
 	Offset int    `json:"offset"`
 }
 
-// GET /tasks?done=&q=&limit=&offset=&order=
+// GET /tasks
 func (a *api) listTasks(w http.ResponseWriter, r *http.Request) {
 	params, err := parseListParams(r.URL.Query())
 	if err != nil {
@@ -234,6 +328,9 @@ func (a *api) listTasks(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		a.fail(w, r, "list tasks", err)
 		return
+	}
+	if tasks == nil {
+		tasks = []Task{} // serialize as [] rather than null
 	}
 	writeJSON(w, http.StatusOK, listResponse{
 		Data: tasks, Total: total, Limit: params.Limit, Offset: params.Offset,
@@ -283,6 +380,7 @@ func (a *api) getTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, task)
 }
 
+// PUT /tasks/{id}: full replacement; both fields are required.
 func (a *api) replaceTask(w http.ResponseWriter, r *http.Request) {
 	id, err := parseID(r)
 	if err != nil {
@@ -290,14 +388,18 @@ func (a *api) replaceTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Title string `json:"title"`
-		Done  bool   `json:"done"`
+		Title *string `json:"title"`
+		Done  *bool   `json:"done"`
 	}
 	if err := decodeJSON(w, r, &body); err != nil {
 		respondDecodeError(w, err)
 		return
 	}
-	task, err := a.store.Replace(r.Context(), id, body.Title, body.Done)
+	if body.Title == nil || body.Done == nil {
+		writeError(w, http.StatusBadRequest, "PUT requires both title and done (use PATCH for partial updates)")
+		return
+	}
+	task, err := a.store.Replace(r.Context(), id, *body.Title, *body.Done)
 	if err != nil {
 		a.fail(w, r, "replace task", err)
 		return
