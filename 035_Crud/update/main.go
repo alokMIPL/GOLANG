@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"net/http"
 	"strings"
 )
@@ -121,8 +122,24 @@ func performUpdateRequest() {
 
 	req, err := http.NewRequest(http.MethodPut, myPostURL, jsonReader)
 	if err != nil {
-		fmt.Println()
+		fmt.Println("Updated Request Error", err)
+		return
 	}
+
+	req.Header.Set("Content-type", "application/json")
+
+	// send the request
+	client := http.Client{}
+	res, err := client.Do(req)
+	if err != nil {
+		fmt.Println("Error sending request : ", err)
+		return
+	}
+
+	defer res.Body.Close()
+
+	data, _ := ioutil.ReadAll(res.Body)
+	fmt.Println("Response : ", string(data))
 
 }
 
