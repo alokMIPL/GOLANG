@@ -1,3 +1,16 @@
+// Package response serves a cat fact over HTTP, backed by a small in-memory
+// cache in front of the catfact.ninja API.
+//
+// The cache has two time windows:
+//
+//   - TTL: how long a fact is considered fresh and served without any
+//     upstream call.
+//   - MaxStale: how long an expired fact may still be served, either while it
+//     refreshes in the background or as a fallback when upstream is failing.
+//
+// Concurrent refreshes are coalesced into one upstream call, failed calls can
+// be retried with exponential backoff, and after a failure the handler leaves
+// upstream alone for a configurable cool-down period.
 package response
 
 import (
@@ -6,13 +19,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"runtime/debug"
-	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
-
-	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -20,470 +28,281 @@ const (
 	defaultMaxStale = 5 * time.Minute
 	defaultTimeout  = 5 * time.Second
 	defaultBackoff  = 2 * time.Second
+	defaultRetries  = 0
 	defaultURL      = "https://catfact.ninja/fact"
 	factSource      = "catfact.ninja"
-	flightKey       = "fact"
+	loggerName      = "response"
+
+	// maxBodyBytes caps how much of an upstream body is ever read.
+	maxBodyBytes = 1 << 20
 )
 
-var _ http.Handler = (*Handler)(nil)
+// CatFactResponse is the upstream payload.
+type CatFactResponse struct {
+	Fact   string `json:"fact"`
+	Length int    `json:"length"`
+}
 
+// FactFetcher retrieves one fact from upstream. Implementations must honour
+// ctx cancellation.
 type FactFetcher func(ctx context.Context) (*CatFactResponse, error)
 
-type cacheEntry struct {
+// UpstreamError reports an unexpected HTTP status from upstream.
+type UpstreamError struct {
+	StatusCode int
+}
+
+func (e *UpstreamError) Error() string {
+	return fmt.Sprintf("upstream returned HTTP %d (%s)", e.StatusCode, http.StatusText(e.StatusCode))
+}
+
+// Retryable reports whether trying again could plausibly succeed.
+func (e *UpstreamError) Retryable() bool {
+	return e.StatusCode == http.StatusTooManyRequests || e.StatusCode >= 500
+}
+
+// BackoffError is returned while the handler is cooling down after a failure
+// and has no usable cached fact to serve instead.
+type BackoffError struct {
+	RetryAfter time.Duration
+	Cause      error
+}
+
+func (e *BackoffError) Error() string {
+	return fmt.Sprintf("upstream cooling down for %s after failure: %v", e.RetryAfter.Round(time.Millisecond), e.Cause)
+}
+
+func (e *BackoffError) Unwrap() error { return e.Cause }
+
+// CacheState describes how a request was satisfied.
+type CacheState string
+
+const (
+	StateHit   CacheState = "HIT"   // fresh cached fact
+	StateStale CacheState = "STALE" // expired fact served within MaxStale
+	StateMiss  CacheState = "MISS"  // fetched from upstream for this request
+)
+
+// entry is one cached fact.
+type entry struct {
 	fact      CatFactResponse
 	fetchedAt time.Time
 }
 
-type failure struct {
-	until time.Time
-	err   error
+// call is one in-flight upstream refresh shared by every waiter.
+type call struct {
+	done chan struct{}
+	res  *CatFactResponse
+	err  error
 }
 
-type backoffError struct {
-	until time.Time
-	err   error
-}
-
-func (e *backoffError) Error() string { return "upstream in backoff: " + e.err.Error() }
-func (e *backoffError) Unwrap() error { return e.err }
-
-type cacheState uint8
-
-const (
-	stateHit cacheState = iota
-	stateMiss
-	stateStale
-)
-
-func (s cacheState) String() string {
-	switch s {
-	case stateHit:
-		return "HIT"
-	case stateStale:
-		return "STALE"
-	default:
-		return "MISS"
-	}
-}
-
-type result struct {
-	fact  CatFactResponse
-	state cacheState
-	age   time.Duration
-}
-
-// Stats is a point-in-time snapshot of handler counters.
-type Stats struct {
-	Hits          uint64 // served from a fresh cache entry
-	Misses        uint64 // had to wait for upstream
-	StaleServed   uint64 // served an expired entry (fallback or background refresh)
-	Refreshes     uint64 // upstream calls started
-	RefreshErrors uint64 // upstream calls that failed
-}
-
-type counters struct {
-	hits, misses, stale, refreshes, refreshErrors atomic.Uint64
-}
-
+// Handler is an http.Handler that serves cached cat facts. Build it with
+// NewHandler; the zero value is not usable.
 type Handler struct {
-	fetch      FactFetcher
-	ttl        time.Duration
-	maxStale   time.Duration
-	timeout    time.Duration
-	backoff    time.Duration
-	retries    int
-	retryDelay time.Duration
-	bgRefresh  bool
-	now        func() time.Time
-	log        *slog.Logger
+	// configuration, immutable after NewHandler
+	fetch       FactFetcher
+	customFetch bool
+	url         string
+	httpClient  *http.Client
+	ttl         time.Duration
+	maxStale    time.Duration
+	timeout     time.Duration
+	backoff     time.Duration
+	retries     int
+	retryDelay  time.Duration
+	bgRefresh   bool
+	now         func() time.Time
+	log         *slog.Logger
 
-	group   singleflight.Group
-	entry   atomic.Pointer[cacheEntry]
-	failure atomic.Pointer[failure]
-	stats   counters
-
-	bgActive atomic.Bool
-	bgMu     sync.Mutex // guards closed and wg.Add against Close
-	closed   bool
-	wg       sync.WaitGroup
+	// mutable state, guarded by mu
+	mu       sync.Mutex
+	cached   *entry
+	lastFail time.Time
+	lastErr  error
+	inflight *call
 }
 
-type Option func(*Handler)
+var _ http.Handler = (*Handler)(nil)
 
-func WithFetcher(f FactFetcher) Option {
-	return func(h *Handler) {
-		if f != nil {
-			h.fetch = f
-		}
-	}
-}
-
-// WithTTL sets how long a fact stays fresh. Zero disables caching.
-func WithTTL(d time.Duration) Option {
-	return func(h *Handler) {
-		if d >= 0 {
-			h.ttl = d
-		}
-	}
-}
-
-func WithMaxStale(d time.Duration) Option {
-	return func(h *Handler) {
-		if d >= 0 {
-			h.maxStale = d
-		}
-	}
-}
-
-func WithTimeout(d time.Duration) Option {
-	return func(h *Handler) {
-		if d > 0 {
-			h.timeout = d
-		}
-	}
-}
-
-func WithBackoff(d time.Duration) Option {
-	return func(h *Handler) {
-		if d >= 0 {
-			h.backoff = d
-		}
-	}
-}
-
-// WithRetries retries a failed upstream call up to n extra times. The delay
-// doubles after each attempt. All attempts share the WithTimeout budget.
-func WithRetries(n int, delay time.Duration) Option {
-	return func(h *Handler) {
-		if n >= 0 && delay >= 0 {
-			h.retries, h.retryDelay = n, delay
-		}
-	}
-}
-
-// WithBackgroundRefresh serves an expired (but not too old) fact immediately
-// and refreshes it in the background, so clients rarely wait on upstream.
-func WithBackgroundRefresh(enabled bool) Option {
-	return func(h *Handler) { h.bgRefresh = enabled }
-}
-
-func WithClock(now func() time.Time) Option {
-	return func(h *Handler) {
-		if now != nil {
-			h.now = now
-		}
-	}
-}
-
-func WithLogger(l *slog.Logger) Option {
-	return func(h *Handler) {
-		if l != nil {
-			h.log = l
-		}
-	}
-}
-
+// NewHandler builds a Handler with sensible defaults, then applies opts in
+// order. Nil options are skipped.
 func NewHandler(opts ...Option) *Handler {
 	h := &Handler{
-		fetch:    NewCatFactFetcher(nil, defaultURL),
 		ttl:      defaultTTL,
 		maxStale: defaultMaxStale,
 		timeout:  defaultTimeout,
 		backoff:  defaultBackoff,
+		retries:  defaultRetries,
+		url:      defaultURL,
 		now:      time.Now,
 		log:      slog.Default(),
 	}
 	for _, opt := range opts {
-		opt(h)
+		if opt != nil {
+			opt(h)
+		}
 	}
+
+	if !h.customFetch {
+		h.fetch = NewCatFactFetcher(h.httpClient, h.url)
+	}
+	// A stale window shorter than the TTL makes no sense; clamp it.
+	if h.maxStale < h.ttl {
+		h.maxStale = h.ttl
+	}
+	h.log = h.log.With("component", loggerName, "source", factSource)
+
 	return h
 }
 
-// Prime warms the cache, e.g. at startup, so the first request is a hit.
-func (h *Handler) Prime(ctx context.Context) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case res := <-h.flight(ctx):
-		return res.Err
-	}
-}
+// Get returns a fact together with how it was obtained and when it was
+// originally fetched. It is the programmatic counterpart of ServeHTTP.
+func (h *Handler) Get(ctx context.Context) (CatFactResponse, CacheState, time.Time, error) {
+	now := h.now()
 
-// Close stops new background refreshes and waits for running ones, or for
-// ctx to end. The handler can still serve requests afterwards.
-func (h *Handler) Close(ctx context.Context) error {
-	h.bgMu.Lock()
-	h.closed = true
-	h.bgMu.Unlock()
+	h.mu.Lock()
+	cached := h.cached
+	lastFail, lastErr := h.lastFail, h.lastErr
+	h.mu.Unlock()
 
-	done := make(chan struct{})
-	go func() {
-		h.wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// Stats returns a snapshot of the handler's counters.
-func (h *Handler) Stats() Stats {
-	return Stats{
-		Hits:          h.stats.hits.Load(),
-		Misses:        h.stats.misses.Load(),
-		StaleServed:   h.stats.stale.Load(),
-		Refreshes:     h.stats.refreshes.Load(),
-		RefreshErrors: h.stats.refreshErrors.Load(),
-	}
-}
-
-func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		_ = WriteJSON(w, http.StatusMethodNotAllowed, apiResponse{
-			OK:    false,
-			Error: "method not allowed",
-		})
-		return
+	var (
+		haveUsable bool
+		age        time.Duration
+	)
+	if cached != nil {
+		age = now.Sub(cached.fetchedAt)
+		haveUsable = age <= h.maxStale
 	}
 
-	res, err := h.get(r.Context())
+	// 1. Fresh: no upstream involved.
+	if haveUsable && age < h.ttl {
+		return cached.fact, StateHit, cached.fetchedAt, nil
+	}
+
+	inBackoff := !lastFail.IsZero() && now.Sub(lastFail) < h.backoff
+
+	// 2. Expired but usable, and background refresh is on: answer now,
+	// refresh behind the scenes (unless we are cooling down).
+	if haveUsable && h.bgRefresh {
+		if !inBackoff {
+			h.start()
+		}
+		return cached.fact, StateStale, cached.fetchedAt, nil
+	}
+
+	// 3. Cooling down after a failure: do not hammer upstream.
+	if inBackoff {
+		if haveUsable {
+			return cached.fact, StateStale, cached.fetchedAt, nil
+		}
+		return CatFactResponse{}, "", time.Time{}, &BackoffError{
+			RetryAfter: h.backoff - now.Sub(lastFail),
+			Cause:      lastErr,
+		}
+	}
+
+	// 4. Synchronous refresh, falling back to stale data on error.
+	res, err := h.wait(ctx, h.start())
 	if err != nil {
-		h.writeError(w, err)
-		return
+		if haveUsable && ctx.Err() == nil {
+			h.log.Warn("serving stale fact after refresh failure", "error", err, "age", age)
+			return cached.fact, StateStale, cached.fetchedAt, nil
+		}
+		return CatFactResponse{}, "", time.Time{}, err
 	}
-
-	h.setCacheHeaders(w, res)
-	// net/http discards the body for HEAD, so no special casing is needed.
-	_ = WriteJSON(w, http.StatusOK, apiResponse{
-		OK:        true,
-		Timestamp: h.now().UTC(),
-		External: &externalFact{
-			Source: factSource,
-			Fact:   res.fact.Fact,
-			Length: res.fact.Length,
-		},
-	})
+	return *res, StateMiss, h.now(), nil
 }
 
-func (h *Handler) setCacheHeaders(w http.ResponseWriter, res result) {
-	age := max(res.age, 0)
-	maxAge := max((h.ttl - age), 0)
-	if res.state == stateStale {
-		maxAge = 0
-	}
+// start begins an upstream refresh, or joins the one already running. The
+// refresh runs on its own context so one impatient client cannot cancel it
+// for everybody else.
+func (h *Handler) start() *call {
+	h.mu.Lock()
+	defer h.mu.Unlock()
 
-	hdr := w.Header()
-	hdr.Set("X-Cache", res.state.String())
-	hdr.Set("Age", strconv.FormatInt(int64(age/time.Second), 10))
-	hdr.Set("Cache-Control", "public, max-age="+strconv.FormatInt(int64(maxAge/time.Second), 10))
+	if h.inflight != nil {
+		return h.inflight
+	}
+	c := &call{done: make(chan struct{})}
+	h.inflight = c
+	go h.run(c)
+	return c
 }
 
-func (h *Handler) writeError(w http.ResponseWriter, err error) {
-	var be *backoffError
-	switch {
-	case errors.As(err, &be):
-		retry := int((be.until.Sub(h.now()) + time.Second - 1) / time.Second) // round up
-		w.Header().Set("Retry-After", strconv.Itoa(max(retry, 1)))
-		h.log.Warn("external: upstream in backoff", "err", be.err, "until", be.until)
-		_ = WriteJSON(w, http.StatusServiceUnavailable, apiResponse{
-			OK:    false,
-			Error: "upstream temporarily unavailable",
-		})
-	case errors.Is(err, context.Canceled):
-		// The client went away; there is nobody left to answer.
-		h.log.Debug("external: client canceled request")
-	case errors.Is(err, context.DeadlineExceeded):
-		h.log.Warn("external: upstream timeout", "err", err)
-		_ = WriteJSON(w, http.StatusGatewayTimeout, apiResponse{
-			OK:    false,
-			Error: "upstream timeout",
-		})
-	default:
-		h.log.Error("external: upstream error", "err", err)
-		_ = WriteJSON(w, http.StatusBadGateway, apiResponse{
-			OK:    false,
-			Error: "failed to fetch from upstream",
-		})
-	}
-}
-
-// get resolves a fact through the cache layers, in order:
-// fresh hit -> background-refreshed stale -> backoff fallback -> upstream.
-func (h *Handler) get(ctx context.Context) (result, error) {
-	now := h.now() // read once so every decision below sees the same instant
-	e := h.entry.Load()
-
-	if e != nil {
-		age := now.Sub(e.fetchedAt)
-		if age < h.ttl {
-			h.stats.hits.Add(1)
-			return result{e.fact, stateHit, age}, nil
-		}
-		if h.bgRefresh && age < h.ttl+h.maxStale {
-			h.refreshAsync(ctx)
-			h.stats.stale.Add(1)
-			return result{e.fact, stateStale, age}, nil
-		}
-	}
-
-	h.stats.misses.Add(1)
-
-	// Upstream recently failed: don't make this request pay for another try.
-	if f := h.failure.Load(); f != nil && now.Before(f.until) {
-		if res, ok := h.staleResult(e, now); ok {
-			h.stats.stale.Add(1)
-			return res, nil
-		}
-		return result{}, &backoffError{until: f.until, err: f.err}
-	}
-
-	select {
-	case <-ctx.Done():
-		return result{}, ctx.Err()
-	case res := <-h.flight(ctx):
-		if res.Err == nil {
-			fresh := res.Val.(*cacheEntry)
-			return result{fresh.fact, stateMiss, max(h.now().Sub(fresh.fetchedAt), 0)}, nil
-		}
-		if sr, ok := h.staleResult(h.entry.Load(), h.now()); ok {
-			h.stats.stale.Add(1)
-			h.log.Warn("external: serving stale fact", "err", res.Err, "age", sr.age)
-			return sr, nil
-		}
-		return result{}, res.Err
-	}
-}
-
-// staleResult returns e if it is still inside the stale window.
-func (h *Handler) staleResult(e *cacheEntry, now time.Time) (result, bool) {
-	if e == nil {
-		return result{}, false
-	}
-	age := now.Sub(e.fetchedAt)
-	if age >= h.ttl+h.maxStale {
-		return result{}, false
-	}
-	return result{e.fact, stateStale, age}, true
-}
-
-// flight runs refresh through singleflight so concurrent callers share one
-// upstream call.
-func (h *Handler) flight(ctx context.Context) <-chan singleflight.Result {
-	return h.group.DoChan(flightKey, func() (any, error) {
-		// A flight may have finished between the caller's cache check and now.
-		if e := h.entry.Load(); e != nil && h.now().Sub(e.fetchedAt) < h.ttl {
-			return e, nil
-		}
-		return h.refresh(ctx)
-	})
-}
-
-// refreshAsync starts at most one background refresh at a time.
-func (h *Handler) refreshAsync(ctx context.Context) {
-	if f := h.failure.Load(); f != nil && h.now().Before(f.until) {
-		return
-	}
-	if !h.bgActive.CompareAndSwap(false, true) {
-		return
-	}
-
-	h.bgMu.Lock()
-	if h.closed {
-		h.bgMu.Unlock()
-		h.bgActive.Store(false)
-		return
-	}
-	h.wg.Add(1)
-	h.bgMu.Unlock()
-
-	go func() {
-		defer h.wg.Done()
-		defer h.bgActive.Store(false)
-		if res := <-h.flight(ctx); res.Err != nil {
-			h.log.Warn("external: background refresh failed", "err", res.Err)
-		}
-	}()
-}
-
-func (h *Handler) refresh(ctx context.Context) (e *cacheEntry, err error) {
-	h.stats.refreshes.Add(1)
-
-	defer func() {
-		if r := recover(); r != nil {
-			h.log.Error("external: upstream fetch panicked",
-				"panic", r, "stack", string(debug.Stack()))
-			e, err = nil, fmt.Errorf("upstream fetch panicked: %v", r)
-		}
-		if err != nil {
-			h.recordFailure(err)
-		} else {
-			h.failure.Store(nil)
-		}
-	}()
-
-	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), h.timeout)
+func (h *Handler) run(c *call) {
+	ctx, cancel := context.WithTimeout(context.Background(), h.timeout)
 	defer cancel()
 
-	got, err := h.fetchWithRetry(fctx)
-	switch {
-	case err != nil:
-		return nil, fmt.Errorf("upstream fetch: %w", err)
-	case got == nil:
-		return nil, errors.New("upstream fetch: empty response")
-	case got.Fact == "":
-		return nil, errors.New("upstream fetch: response has no fact")
+	started := h.now()
+	res, err := h.fetchWithRetry(ctx)
+	if err == nil && (res == nil || res.Fact == "") {
+		err = errors.New("upstream returned an empty fact")
 	}
 
-	e = &cacheEntry{fact: *got, fetchedAt: h.now()}
-	h.entry.Store(e)
-	return e, nil
+	h.mu.Lock()
+	if err != nil {
+		h.lastFail, h.lastErr = h.now(), err
+	} else {
+		h.cached = &entry{fact: *res, fetchedAt: h.now()}
+		h.lastFail, h.lastErr = time.Time{}, nil
+	}
+	h.inflight = nil
+	h.mu.Unlock()
+
+	if err != nil {
+		h.log.Error("refresh failed", "error", err, "elapsed", h.now().Sub(started))
+	} else {
+		h.log.Debug("refresh succeeded", "elapsed", h.now().Sub(started))
+	}
+
+	c.res, c.err = res, err
+	close(c.done)
 }
 
-func (h *Handler) fetchWithRetry(ctx context.Context) (*CatFactResponse, error) {
-	var lastErr error
-	for attempt := 0; attempt <= h.retries; attempt++ {
-		if attempt > 0 {
-			if err := sleep(ctx, h.retryDelay<<(attempt-1)); err != nil {
-				return nil, errors.Join(lastErr, err)
-			}
-		}
-
-		got, err := h.fetch(ctx)
-		if err == nil {
-			return got, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
-			break
-		}
-	}
-	return nil, lastErr
-}
-
-func (h *Handler) recordFailure(err error) {
-	h.stats.refreshErrors.Add(1)
-	if h.backoff > 0 {
-		h.failure.Store(&failure{until: h.now().Add(h.backoff), err: err})
-	}
-}
-
-// sleep waits for d or until ctx ends.
-func sleep(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-
+// wait blocks until c finishes or ctx is done.
+func (h *Handler) wait(ctx context.Context, c *call) (*CatFactResponse, error) {
 	select {
+	case <-c.done:
+		return c.res, c.err
 	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
+		return nil, ctx.Err()
 	}
+}
+
+// fetchWithRetry calls the fetcher, retrying transient failures with a
+// doubling delay. All attempts share ctx's deadline.
+func (h *Handler) fetchWithRetry(ctx context.Context) (*CatFactResponse, error) {
+	delay := h.retryDelay
+	for attempt := 0; ; attempt++ {
+		res, err := h.fetch(ctx)
+		if err == nil {
+			return res, nil
+		}
+		if attempt >= h.retries || !retryable(err) || ctx.Err() != nil {
+			return nil, err
+		}
+
+		h.log.Warn("upstream call failed, retrying",
+			"attempt", attempt+1, "of", h.retries+1, "delay", delay, "error", err)
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("%w (last error: %v)", ctx.Err(), err)
+		case <-timer.C:
+		}
+		delay *= 2
+	}
+}
+
+func retryable(err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var ue *UpstreamError
+	if errors.As(err, &ue) {
+		return ue.Retryable()
+	}
+	return true
 }
