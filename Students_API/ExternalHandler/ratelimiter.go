@@ -4,27 +4,67 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// maxCleanupInterval caps how long idle keys can linger, even for large windows.
 const maxCleanupInterval = time.Minute
 
-// bucket holds the request timestamps for one key. It grows up to `limit`
-// entries and is then used as a ring buffer, so every operation is O(1).
+const (
+	headerLimit      = "X-RateLimit-Limit"
+	headerRemaining  = "X-RateLimit-Remaining"
+	headerReset      = "X-RateLimit-Reset" // seconds until a slot frees up
+	headerRetryAfter = "Retry-After"
+)
+
 type bucket struct {
 	times []time.Time
-	head  int // index of the oldest entry once the ring is full
+	head  int
 }
 
-// newest returns the most recent timestamp. Only call on a non-empty bucket.
+func (b *bucket) at(i int) time.Time {
+	return b.times[(b.head+i)%len(b.times)]
+}
+
 func (b *bucket) newest() time.Time {
-	return b.times[(b.head+len(b.times)-1)%len(b.times)]
+	return b.at(len(b.times) - 1)
 }
 
-// RateLimiter is a per-key sliding-window limiter.
+func (b *bucket) windowState(now, cutoff time.Time, window time.Duration) (count int, resetAfter time.Duration) {
+	n := len(b.times)
+	if n == 0 {
+		return 0, 0
+	}
+	idx := sort.Search(n, func(i int) bool { return b.at(i).After(cutoff) })
+	count = n - idx
+	if count == 0 {
+		return 0, 0
+	}
+	resetAfter = b.at(idx).Add(window).Sub(now)
+	if resetAfter < 0 {
+		resetAfter = 0
+	}
+	return count, resetAfter
+}
+
+type Decision struct {
+	Allowed    bool          // whether the request may proceed
+	Limit      int           // max requests per window
+	Remaining  int           // requests left in the current window
+	RetryAfter time.Duration // when denied: how long to wait
+	ResetAfter time.Duration // time until the next slot frees up
+}
+
+type Stats struct {
+	Allowed uint64
+	Denied  uint64
+	Keys    int
+}
+
 type RateLimiter struct {
 	mu      sync.Mutex
 	buckets map[string]*bucket
@@ -32,36 +72,40 @@ type RateLimiter struct {
 	window  time.Duration
 	keyFunc func(*http.Request) string
 	now     func() time.Time // replaceable in tests
-	done    chan struct{}
-	once    sync.Once
+
+	maxKeys     int                                           // 0 = unlimited
+	skip        func(*http.Request) bool                      // true = bypass limiter
+	onLimited   func(r *http.Request, key string, d Decision) // optional hook
+	sendHeaders bool
+
+	allowed uint64
+	denied  uint64
+
+	done chan struct{}
+	once sync.Once
 }
 
-// NewRateLimiter allows `limit` requests per `window` for each key.
-// It starts a background cleanup goroutine; call Close when finished.
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 	if limit <= 0 {
 		limit = 1
 	}
-	if window <=  0 {
-		window =  t ime.Minute
+	if window <= 0 {
+		window = time.Minute
 	}
 
-	r                   l  := &RateLimiter{
-		buckets: make(map[string]*bucket),
-		limit:   limit,
-		window:  window,
-		keyFunc: remoteIP,
-		now:     time.Now,
-		done:    make(chan struct{}),
+	rl := &RateLimiter{
+		buckets:     make(map[string]*bucket),
+		limit:       limit,
+		window:      window,
+		keyFunc:     remoteIP,
+		now:         time.Now,
+		sendHeaders: true,
+		done:        make(chan struct{}),
 	}
 	go rl.cleanupLoop()
 	return rl
 }
 
-// WithKeyFunc overrides how the client key is derived (e.g. API key, or
-// X-Forwarded-For when behind a trusted proxy). Call before serving.
-// Never derive the key from headers a client can spoof unless a trusted proxy
-// sets them, otherwise attackers can dodge the limit and bloat memory.
 func (rl *RateLimiter) WithKeyFunc(fn func(*http.Request) string) *RateLimiter {
 	if fn != nil {
 		rl.keyFunc = fn
@@ -69,18 +113,46 @@ func (rl *RateLimiter) WithKeyFunc(fn func(*http.Request) string) *RateLimiter {
 	return rl
 }
 
-// Close stops the cleanup goroutine. Safe to call multiple times.
-func (rl *RateLimiter) Close() { rl.once.Do(func() { close(rl.done) }) }
-
-// Allow reports whether a request for key is permitted right now.
-func (rl *RateLimiter) Allow(key string) bool {
-	ok, _ := rl.allow(key)
-	return ok
+func (rl *RateLimiter) WithMaxKeys(n int) *RateLimiter {
+	if n >= 0 {
+		rl.maxKeys = n
+	}
+	return rl
 }
 
-// allow returns whether the request is permitted and, if not,
-// how long until the next slot frees up.
-func (rl *RateLimiter) allow(key string) (bool, time.Duration) {
+func (rl *RateLimiter) WithSkip(fn func(*http.Request) bool) *RateLimiter {
+	rl.skip = fn
+	return rl
+}
+
+func (rl *RateLimiter) WithOnLimited(fn func(r *http.Request, key string, d Decision)) *RateLimiter {
+	rl.onLimited = fn
+	return rl
+}
+
+func (rl *RateLimiter) WithHeaders(enabled bool) *RateLimiter {
+	rl.sendHeaders = enabled
+	return rl
+}
+
+func (rl *RateLimiter) Close() { rl.once.Do(func() { close(rl.done) }) }
+
+func (rl *RateLimiter) Allow(key string) bool {
+	return rl.Check(key).Allowed
+}
+
+func (rl *RateLimiter) Check(key string) Decision {
+	d := rl.check(key)
+	if d.Allowed {
+		atomic.AddUint64(&rl.allowed, 1)
+	} else {
+		atomic.AddUint64(&rl.denied, 1)
+	}
+	return d
+}
+
+// Peek reports what Check would return for key without recording a request.
+func (rl *RateLimiter) Peek(key string) Decision {
 	now := rl.now()
 	cutoff := now.Add(-rl.window)
 
@@ -89,27 +161,101 @@ func (rl *RateLimiter) allow(key string) (bool, time.Duration) {
 
 	b := rl.buckets[key]
 	if b == nil {
+		return Decision{Allowed: true, Limit: rl.limit, Remaining: rl.limit}
+	}
+	count, reset := b.windowState(now, cutoff, rl.window)
+	d := Decision{
+		Allowed:    count < rl.limit,
+		Limit:      rl.limit,
+		Remaining:  rl.limit - count,
+		ResetAfter: reset,
+	}
+	if !d.Allowed {
+		d.RetryAfter = reset
+	}
+	return d
+}
+
+// Reset forgets all history for key (e.g. after a successful login or an
+// admin override).
+func (rl *RateLimiter) Reset(key string) {
+	rl.mu.Lock()
+	delete(rl.buckets, key)
+	rl.mu.Unlock()
+}
+
+// Len returns the number of keys currently tracked.
+func (rl *RateLimiter) Len() int {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	return len(rl.buckets)
+}
+
+// Stats returns a snapshot of counters.
+func (rl *RateLimiter) Stats() Stats {
+	return Stats{
+		Allowed: atomic.LoadUint64(&rl.allowed),
+		Denied:  atomic.LoadUint64(&rl.denied),
+		Keys:    rl.Len(),
+	}
+}
+
+// check is the locked core of Check.
+func (rl *RateLimiter) check(key string) Decision {
+	now := rl.now()
+	cutoff := now.Add(-rl.window)
+
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	b := rl.buckets[key]
+	if b == nil {
+		if rl.maxKeys > 0 && len(rl.buckets) >= rl.maxKeys {
+			rl.sweepLocked(cutoff)
+			if len(rl.buckets) >= rl.maxKeys {
+				return Decision{
+					Limit:      rl.limit,
+					RetryAfter: rl.window,
+					ResetAfter: rl.window,
+				}
+			}
+		}
 		b = &bucket{}
 		rl.buckets[key] = b
 	}
 
-	// Fewer than `limit` entries ever recorded: always room.
 	if len(b.times) < rl.limit {
+		// Fewer than `limit` entries ever recorded: always room.
 		b.times = append(b.times, now)
-		return true, 0
+	} else {
+		// Ring is full: the oldest entry decides.
+		oldest := b.times[b.head]
+		if oldest.After(cutoff) {
+			wait := oldest.Add(rl.window).Sub(now)
+			return Decision{
+				Limit:      rl.limit,
+				Remaining:  0,
+				RetryAfter: wait,
+				ResetAfter: wait,
+			}
+		}
+		// Oldest has expired, so overwrite it with this request.
+		b.times[b.head] = now
+		b.head = (b.head + 1) % rl.limit
 	}
 
-	// Ring is full: the oldest entry decides.
-	oldest := b.times[b.head]
-	if oldest.After(cutoff) {
-		return false, oldest.Add(rl.window).Sub(now)
+	count, reset := b.windowState(now, cutoff, rl.window)
+	return Decision{
+		Allowed:    true,
+		Limit:      rl.limit,
+		Remaining:  rl.limit - count,
+		ResetAfter: reset,
 	}
-
-	// Oldest has expired, so overwrite it with this request.
-	b.times[b.head] = now
-	b.head = (b.head + 1) % rl.limit
-	return true, 0
 }
+
+// ---------------------------------------------------------------------------
+// Cleanup
+// ---------------------------------------------------------------------------
 
 func (rl *RateLimiter) cleanupLoop() {
 	interval := rl.window
@@ -135,7 +281,11 @@ func (rl *RateLimiter) cleanup() {
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	rl.sweepLocked(cutoff)
+}
 
+// sweepLocked deletes expired keys. Caller must hold rl.mu.
+func (rl *RateLimiter) sweepLocked(cutoff time.Time) {
 	for key, b := range rl.buckets {
 		if len(b.times) == 0 || !b.newest().After(cutoff) {
 			delete(rl.buckets, key)
@@ -143,16 +293,35 @@ func (rl *RateLimiter) cleanup() {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// HTTP middleware
+// ---------------------------------------------------------------------------
+
 // Middleware rejects requests over the limit with 429 and a Retry-After header.
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ok, retry := rl.allow(rl.keyFunc(r))
-		if !ok {
-			secs := int(math.Ceil(retry.Seconds()))
-			if secs < 1 {
-				secs = 1
+		if rl.skip != nil && rl.skip(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
+		key := rl.keyFunc(r)
+		if key == "" {
+			key = remoteIP(r) // never let an empty key share one bucket by accident
+		}
+
+		d := rl.Check(key)
+		if rl.sendHeaders {
+			w.Header().Set(headerLimit, strconv.Itoa(d.Limit))
+			w.Header().Set(headerRemaining, strconv.Itoa(d.Remaining))
+			w.Header().Set(headerReset, strconv.Itoa(ceilSeconds(d.ResetAfter)))
+		}
+
+		if !d.Allowed {
+			w.Header().Set(headerRetryAfter, strconv.Itoa(ceilSeconds(d.RetryAfter)))
+			if rl.onLimited != nil {
+				rl.onLimited(r, key, d)
 			}
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
 			_ = WriteJSON(w, http.StatusTooManyRequests, apiResponse{
 				OK:    false,
 				Error: "rate limit exceeded",
@@ -163,10 +332,83 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// ceilSeconds rounds up to whole seconds, with a floor of 1.
+func ceilSeconds(d time.Duration) int {
+	secs := int(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
+}
+
+// ---------------------------------------------------------------------------
+// Key functions
+// ---------------------------------------------------------------------------
+
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// HeaderKey keys on the value of a request header (e.g. "X-API-Key").
+// Requests without the header fall back to the remote IP.
+// Only use this for headers you authenticate or otherwise trust.
+func HeaderKey(name string) func(*http.Request) string {
+	return func(r *http.Request) string {
+		if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
+			return "hdr:" + v
+		}
+		return remoteIP(r)
+	}
+}
+
+// ParseCIDRs parses a list of CIDR strings (e.g. "10.0.0.0/8") for use with
+// TrustedProxyKey. Invalid entries are skipped.
+func ParseCIDRs(cidrs ...string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(strings.TrimSpace(c)); err == nil {
+			nets = append(nets, n)
+		}
+	}
+	return nets
+}
+
+// TrustedProxyKey derives the client IP from X-Forwarded-For, but only when
+// the direct peer is one of the trusted proxies. It walks the header from
+// right to left and returns the first address that is not itself a trusted
+// proxy, which is the closest hop an attacker cannot forge.
+func TrustedProxyKey(trusted []*net.IPNet) func(*http.Request) string {
+	isTrusted := func(ip net.IP) bool {
+		for _, n := range trusted {
+			if n.Contains(ip) {
+				return true
+			}
+		}
+		return false
+	}
+
+	return func(r *http.Request) string {
+		peer := remoteIP(r)
+		peerIP := net.ParseIP(peer)
+		if peerIP == nil || !isTrusted(peerIP) {
+			return peer // direct client, or untrusted peer: ignore XFF
+		}
+
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			candidate := strings.TrimSpace(parts[i])
+			ip := net.ParseIP(candidate)
+			if ip == nil {
+				continue
+			}
+			if !isTrusted(ip) {
+				return ip.String()
+			}
+		}
+		return peer
+	}
 }
