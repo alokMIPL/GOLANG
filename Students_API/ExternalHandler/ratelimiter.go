@@ -1,6 +1,8 @@
 package response
 
 import (
+	"context"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -19,6 +21,12 @@ const (
 	headerRemaining  = "X-RateLimit-Remaining"
 	headerReset      = "X-RateLimit-Reset" // seconds until a slot frees up
 	headerRetryAfter = "Retry-After"
+)
+
+var (
+	ErrClosed = errors.New("ratelimit: limiter closed")
+
+	ErrWouldExceedDeadline = errors.New("ratelimit: wait would exceed context deadline")
 )
 
 type bucket struct {
@@ -60,9 +68,10 @@ type Decision struct {
 }
 
 type Stats struct {
-	Allowed uint64
-	Denied  uint64
-	Keys    int
+	Allowed        uint64 // requests that were let through
+	Denied         uint64 // requests rejected (includes CapacityDenied)
+	CapacityDenied uint64 // rejections caused by WithMaxKeys being exhausted
+	Keys           int    // keys currently tracked
 }
 
 type RateLimiter struct {
@@ -73,13 +82,15 @@ type RateLimiter struct {
 	keyFunc func(*http.Request) string
 	now     func() time.Time // replaceable in tests
 
-	maxKeys     int                                           // 0 = unlimited
-	skip        func(*http.Request) bool                      // true = bypass limiter
-	onLimited   func(r *http.Request, key string, d Decision) // optional hook
-	sendHeaders bool
+	maxKeys       int                                           // 0 = unlimited
+	skip          func(*http.Request) bool                      // true = bypass limiter
+	onLimited     func(r *http.Request, key string, d Decision) // optional hook
+	deniedHandler http.Handler                                  // optional custom 429 response
+	sendHeaders   bool
 
-	allowed uint64
-	denied  uint64
+	allowed        uint64
+	denied         uint64
+	capacityDenied uint64
 
 	done chan struct{}
 	once sync.Once
@@ -130,6 +141,11 @@ func (rl *RateLimiter) WithOnLimited(fn func(r *http.Request, key string, d Deci
 	return rl
 }
 
+func (rl *RateLimiter) WithDeniedHandler(h http.Handler) *RateLimiter {
+	rl.deniedHandler = h
+	return rl
+}
+
 func (rl *RateLimiter) WithHeaders(enabled bool) *RateLimiter {
 	rl.sendHeaders = enabled
 	return rl
@@ -137,21 +153,67 @@ func (rl *RateLimiter) WithHeaders(enabled bool) *RateLimiter {
 
 func (rl *RateLimiter) Close() { rl.once.Do(func() { close(rl.done) }) }
 
+func (rl *RateLimiter) Limit() int { return rl.limit }
+
+func (rl *RateLimiter) Window() time.Duration { return rl.window }
+
 func (rl *RateLimiter) Allow(key string) bool {
 	return rl.Check(key).Allowed
 }
 
 func (rl *RateLimiter) Check(key string) Decision {
 	d := rl.check(key)
+	rl.record(d)
+	return d
+}
+
+func (rl *RateLimiter) record(d Decision) {
 	if d.Allowed {
 		atomic.AddUint64(&rl.allowed, 1)
 	} else {
 		atomic.AddUint64(&rl.denied, 1)
 	}
-	return d
 }
 
-// Peek reports what Check would return for key without recording a request.
+func (rl *RateLimiter) Wait(ctx context.Context, key string) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		select {
+		case <-rl.done:
+			return ErrClosed
+		default:
+		}
+
+		d := rl.check(key)
+		if d.Allowed {
+			atomic.AddUint64(&rl.allowed, 1)
+			return nil
+		}
+
+		wait := d.RetryAfter
+		if wait <= 0 {
+			wait = time.Millisecond // guard against a busy loop
+		}
+		if deadline, ok := ctx.Deadline(); ok && rl.now().Add(wait).After(deadline) {
+			return ErrWouldExceedDeadline
+		}
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-rl.done:
+			timer.Stop()
+			return ErrClosed
+		case <-timer.C:
+			// Loop and try again; another caller may have taken the slot.
+		}
+	}
+}
+
 func (rl *RateLimiter) Peek(key string) Decision {
 	now := rl.now()
 	cutoff := now.Add(-rl.window)
@@ -161,6 +223,9 @@ func (rl *RateLimiter) Peek(key string) Decision {
 
 	b := rl.buckets[key]
 	if b == nil {
+		if rl.atCapacityLocked(cutoff, false) {
+			return rl.capacityDecision()
+		}
 		return Decision{Allowed: true, Limit: rl.limit, Remaining: rl.limit}
 	}
 	count, reset := b.windowState(now, cutoff, rl.window)
@@ -184,6 +249,13 @@ func (rl *RateLimiter) Reset(key string) {
 	rl.mu.Unlock()
 }
 
+// ResetAll forgets every key. Counters returned by Stats are not affected.
+func (rl *RateLimiter) ResetAll() {
+	rl.mu.Lock()
+	rl.buckets = make(map[string]*bucket)
+	rl.mu.Unlock()
+}
+
 // Len returns the number of keys currently tracked.
 func (rl *RateLimiter) Len() int {
 	rl.mu.Lock()
@@ -191,16 +263,31 @@ func (rl *RateLimiter) Len() int {
 	return len(rl.buckets)
 }
 
+// Keys returns a sorted snapshot of the keys currently tracked.
+// Intended for debugging and admin endpoints, not the hot path.
+func (rl *RateLimiter) Keys() []string {
+	rl.mu.Lock()
+	keys := make([]string, 0, len(rl.buckets))
+	for k := range rl.buckets {
+		keys = append(keys, k)
+	}
+	rl.mu.Unlock()
+
+	sort.Strings(keys)
+	return keys
+}
+
 // Stats returns a snapshot of counters.
 func (rl *RateLimiter) Stats() Stats {
 	return Stats{
-		Allowed: atomic.LoadUint64(&rl.allowed),
-		Denied:  atomic.LoadUint64(&rl.denied),
-		Keys:    rl.Len(),
+		Allowed:        atomic.LoadUint64(&rl.allowed),
+		Denied:         atomic.LoadUint64(&rl.denied),
+		CapacityDenied: atomic.LoadUint64(&rl.capacityDenied),
+		Keys:           rl.Len(),
 	}
 }
 
-// check is the locked core of Check.
+// check is the locked core of Check. It does not touch the counters.
 func (rl *RateLimiter) check(key string) Decision {
 	now := rl.now()
 	cutoff := now.Add(-rl.window)
@@ -210,17 +297,11 @@ func (rl *RateLimiter) check(key string) Decision {
 
 	b := rl.buckets[key]
 	if b == nil {
-		if rl.maxKeys > 0 && len(rl.buckets) >= rl.maxKeys {
-			rl.sweepLocked(cutoff)
-			if len(rl.buckets) >= rl.maxKeys {
-				return Decision{
-					Limit:      rl.limit,
-					RetryAfter: rl.window,
-					ResetAfter: rl.window,
-				}
-			}
+		if rl.atCapacityLocked(cutoff, true) {
+			atomic.AddUint64(&rl.capacityDenied, 1)
+			return rl.capacityDecision()
 		}
-		b = &bucket{}
+		b = &bucket{times: make([]time.Time, 0, rl.limit)}
 		rl.buckets[key] = b
 	}
 
@@ -253,10 +334,33 @@ func (rl *RateLimiter) check(key string) Decision {
 	}
 }
 
+// atCapacityLocked reports whether a new key would exceed maxKeys. When sweep
+// is true it first tries to make room by evicting idle keys.
+// Caller must hold rl.mu.
+func (rl *RateLimiter) atCapacityLocked(cutoff time.Time, sweep bool) bool {
+	if rl.maxKeys <= 0 || len(rl.buckets) < rl.maxKeys {
+		return false
+	}
+	if sweep {
+		rl.sweepLocked(cutoff)
+	}
+	return len(rl.buckets) >= rl.maxKeys
+}
+
+// capacityDecision is returned when a new key cannot be tracked.
+func (rl *RateLimiter) capacityDecision() Decision {
+	return Decision{
+		Limit:      rl.limit,
+		RetryAfter: rl.window,
+		ResetAfter: rl.window,
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Cleanup
 // ---------------------------------------------------------------------------
 
+// cleanupLoop periodically evicts idle keys until Close is called.
 func (rl *RateLimiter) cleanupLoop() {
 	interval := rl.window
 	if interval > maxCleanupInterval {
@@ -297,6 +401,16 @@ func (rl *RateLimiter) sweepLocked(cutoff time.Time) {
 // HTTP middleware
 // ---------------------------------------------------------------------------
 
+// decisionCtxKey is the context key under which Middleware stores a Decision.
+type decisionCtxKey struct{}
+
+// DecisionFromContext returns the Decision Middleware made for this request,
+// if any. Downstream handlers can use it to show remaining quota.
+func DecisionFromContext(ctx context.Context) (Decision, bool) {
+	d, ok := ctx.Value(decisionCtxKey{}).(Decision)
+	return d, ok
+}
+
 // Middleware rejects requests over the limit with 429 and a Retry-After header.
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -311,6 +425,8 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 		}
 
 		d := rl.Check(key)
+		r = r.WithContext(context.WithValue(r.Context(), decisionCtxKey{}, d))
+
 		if rl.sendHeaders {
 			w.Header().Set(headerLimit, strconv.Itoa(d.Limit))
 			w.Header().Set(headerRemaining, strconv.Itoa(d.Remaining))
@@ -322,6 +438,10 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 			if rl.onLimited != nil {
 				rl.onLimited(r, key, d)
 			}
+			if rl.deniedHandler != nil {
+				rl.deniedHandler.ServeHTTP(w, r)
+				return
+			}
 			_ = WriteJSON(w, http.StatusTooManyRequests, apiResponse{
 				OK:    false,
 				Error: "rate limit exceeded",
@@ -330,6 +450,11 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// MiddlewareFunc is a convenience wrapper for http.HandlerFunc handlers.
+func (rl *RateLimiter) MiddlewareFunc(next http.HandlerFunc) http.Handler {
+	return rl.Middleware(next)
 }
 
 // ceilSeconds rounds up to whole seconds, with a floor of 1.
@@ -345,6 +470,8 @@ func ceilSeconds(d time.Duration) int {
 // Key functions
 // ---------------------------------------------------------------------------
 
+// remoteIP returns the host part of r.RemoteAddr, or the whole value if it
+// cannot be split (e.g. a Unix socket address).
 func remoteIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -352,6 +479,9 @@ func remoteIP(r *http.Request) string {
 	}
 	return host
 }
+
+// RemoteIPKey keys on the direct peer's IP. This is the default.
+func RemoteIPKey() func(*http.Request) string { return remoteIP }
 
 // HeaderKey keys on the value of a request header (e.g. "X-API-Key").
 // Requests without the header fall back to the remote IP.
@@ -362,6 +492,26 @@ func HeaderKey(name string) func(*http.Request) string {
 			return "hdr:" + v
 		}
 		return remoteIP(r)
+	}
+}
+
+// PathKey wraps another key function so each URL path gets its own budget,
+// e.g. PathKey(RemoteIPKey()) limits "/login" and "/search" separately.
+func PathKey(base func(*http.Request) string) func(*http.Request) string {
+	return func(r *http.Request) string {
+		return base(r) + "|path:" + r.URL.Path
+	}
+}
+
+// CompositeKey joins the outputs of several key functions with "|".
+// Empty components are kept so that positions stay unambiguous.
+func CompositeKey(fns ...func(*http.Request) string) func(*http.Request) string {
+	return func(r *http.Request) string {
+		parts := make([]string, len(fns))
+		for i, fn := range fns {
+			parts[i] = fn(r)
+		}
+		return strings.Join(parts, "|")
 	}
 }
 
@@ -398,7 +548,10 @@ func TrustedProxyKey(trusted []*net.IPNet) func(*http.Request) string {
 			return peer // direct client, or untrusted peer: ignore XFF
 		}
 
-		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		// Multiple X-Forwarded-For headers are equivalent to one
+		// comma-joined header, so read them all.
+		xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
+		parts := strings.Split(xff, ",")
 		for i := len(parts) - 1; i >= 0; i-- {
 			candidate := strings.TrimSpace(parts[i])
 			ip := net.ParseIP(candidate)
